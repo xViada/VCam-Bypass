@@ -264,6 +264,18 @@
     return out;
   }
 
+  function cloneCapabilities(value) {
+    if (Array.isArray(value)) return value.map(cloneCapabilities);
+    if (value && typeof value === "object") {
+      const out = {};
+      Object.keys(value).forEach((key) => {
+        out[key] = cloneCapabilities(value[key]);
+      });
+      return out;
+    }
+    return value;
+  }
+
   // Mimics a MediaDeviceInfo while exposing spoofed values.
   function makeFakeDeviceInfo(realDevice, identity) {
     const obj = {};
@@ -281,6 +293,38 @@
         groupId: identity.getGroupId()
       })
     });
+
+    // InputDeviceInfo.getCapabilities() is a native method that relies on
+    // internal slots. Our fake object inherits that prototype so the method
+    // exists, but calling it on this plain object throws "Illegal invocation".
+    // Sites like Google Meet call it on every device from enumerateDevices(),
+    // so provide our own spoofed implementation instead.
+    try {
+      if (realDevice && typeof realDevice.getCapabilities === "function") {
+        const origGetCaps = realDevice.getCapabilities.bind(realDevice);
+        Object.defineProperty(obj, "getCapabilities", {
+          configurable: true,
+          value: () => {
+            let caps = {};
+            try {
+              const realCaps = origGetCaps();
+              if (realCaps && typeof realCaps === "object") {
+                caps = cloneCapabilities(realCaps);
+              }
+            } catch (e) {}
+            caps.deviceId = identity.getDeviceId();
+            caps.groupId = identity.getGroupId();
+            if (identity.kind === "videoinput") {
+              const profile = resolveCameraProfile();
+              const facing = profile && typeof profile.facing === "string" ? profile.facing : "";
+              caps.facingMode = facing ? [facing] : [];
+            }
+            return caps;
+          }
+        });
+      }
+    } catch (e) {}
+
     try {
       Object.setPrototypeOf(obj, Object.getPrototypeOf(realDevice));
     } catch (e) {}
@@ -536,6 +580,40 @@
     return out;
   }
 
+  function spoofConstraintValue(value, realId, fakeId) {
+    if (!realId) return value;
+    if (typeof value === "string") return value === realId ? fakeId : value;
+    if (Array.isArray(value)) return value.map((v) => spoofConstraintValue(v, realId, fakeId));
+    if (value && typeof value === "object") {
+      const out = {};
+      Object.keys(value).forEach((key) => {
+        out[key] = spoofConstraintValue(value[key], realId, fakeId);
+      });
+      return out;
+    }
+    return value;
+  }
+
+  // Walks the constraints (including `advanced` sets) and rewrites the real
+  // deviceId/groupId values wherever they appear.
+  function spoofConstraintObject(value, real, identity) {
+    if (Array.isArray(value)) {
+      return value.map((v) => spoofConstraintObject(v, real, identity));
+    }
+    if (!value || typeof value !== "object") return value;
+    const out = {};
+    Object.keys(value).forEach((key) => {
+      if (key === "deviceId") {
+        out[key] = spoofConstraintValue(value[key], real.deviceId || null, identity.deviceId);
+      } else if (key === "groupId") {
+        out[key] = spoofConstraintValue(value[key], real.groupId || null, identity.groupId);
+      } else {
+        out[key] = spoofConstraintObject(value[key], real, identity);
+      }
+    });
+    return out;
+  }
+
   function applyTrackMask(track, identity) {
     try {
       Object.defineProperty(track, "label", {
@@ -543,6 +621,25 @@
         enumerable: true,
         get: () => identity.label
       });
+    } catch (e) {}
+
+    // getConstraints() is a native copy of the constraints used to open the
+    // track, which still contain the real deviceId/groupId. Rewrite them so
+    // the page never sees the real ids (Google Meet reads this too).
+    try {
+      if (typeof track.getConstraints === "function") {
+        const origGetConstraints = track.getConstraints.bind(track);
+        track.getConstraints = function () {
+          const out = origGetConstraints();
+          try {
+            const real = realTrackSettings(track) || {};
+            if (!out || typeof out !== "object") return out;
+            return spoofConstraintObject(out, real, identity);
+          } catch (e) {
+            return out;
+          }
+        };
+      }
     } catch (e) {}
 
     if (identity.kind === "video") {
